@@ -1,0 +1,1 @@
+"""FastMCP gateway demo package."""

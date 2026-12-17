@@ -1,0 +1,80 @@
+services:
+  hello-server:
+    build: .
+    command: ["mcp-hello-server"]
+    environment:
+      MCP_HOST: 0.0.0.0
+      HELLO_PORT: 8001
+    expose:
+      - "8001"
+    init: true
+    read_only: true
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8001), timeout=2).close()"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+  datetime-server:
+    build: .
+    command: ["mcp-datetime-server"]
+    environment:
+      MCP_HOST: 0.0.0.0
+      DATETIME_PORT: 8002
+    expose:
+      - "8002"
+    init: true
+    read_only: true
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8002), timeout=2).close()"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+  gateway:
+    build: .
+    command: ["mcp-gateway"]
+    environment:
+      MCP_HOST: 0.0.0.0
+      GATEWAY_PORT: 8000
+      GATEWAY_PUBLIC_URL: ${GATEWAY_PUBLIC_URL:-http://127.0.0.1:8000}
+      HELLO_MCP_URL: http://hello-server:8001/mcp
+      DATETIME_MCP_URL: http://datetime-server:8002/mcp
+      DATABASE_PATH: /data/gateway.sqlite3
+    depends_on:
+      hello-server:
+        condition: service_healthy
+      datetime-server:
+        condition: service_healthy
+    ports:
+      - "${GATEWAY_BIND_ADDRESS:-127.0.0.1}:8000:8000"
+    init: true
+    read_only: true
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp
+    volumes:
+      - gateway-data:/data
+
+volumes:
+  gateway-data:
