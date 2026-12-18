@@ -6,7 +6,7 @@ import asyncio
 
 from fastmcp.server.auth import AccessToken, AuthCheck, AuthContext, TokenVerifier
 
-from mcp_gateway.database import GatewayDatabase
+from mcp_gateway.storage.database import GatewayDatabase
 
 
 class DatabaseTokenVerifier(TokenVerifier):
@@ -17,17 +17,18 @@ class DatabaseTokenVerifier(TokenVerifier):
         self.database = database
 
     async def verify_token(self, token: str) -> AccessToken | None:
-        """Return authenticated client identity only for active, unexpired tokens."""
-        identity = await asyncio.to_thread(self.database.get_token_identity, token)
+        """Return a verified federated human identity for an active gateway token."""
+        identity = await asyncio.to_thread(self.database.federated_token_identity, token)
         if identity is None:
             return None
+        principal_type, principal_id, expires_at = identity
         return AccessToken(
             token=token,
-            client_id=identity.client_id,
-            subject=identity.client_id,
-            scopes=[],
-            expires_at=identity.expires_at,
-            claims={"sub": identity.client_id},
+            client_id=principal_id,
+            subject=principal_id,
+            scopes=["mcp:tools"],
+            expires_at=expires_at,
+            claims={"principal_type": principal_type, "principal_id": principal_id},
         )
 
 
@@ -44,17 +45,18 @@ def server_access_check(database: GatewayDatabase) -> AuthCheck:
         if server_name not in {"hello", "datetime"}:
             return False
 
-        # Hosted OAuth tokens identify the registered application in client_id;
-        # policy decisions must use the enterprise that signed in (the subject).
-        enterprise_id = (
-            context.token.claims.get("enterprise_client_id")
-            or context.token.subject
-            or context.token.client_id
-        )
-        return await asyncio.to_thread(
-            database.client_can_access,
-            enterprise_id,
-            server_name,
-        )
+        # The registered OAuth client identifies the calling app. Authorization
+        # always uses the human principal established by Meri Pehchaan and mapped
+        # by an operator to an enterprise or citizen policy record.
+        principal_type = context.token.claims.get("principal_type")
+        principal_id = context.token.claims.get("principal_id")
+        if principal_type and principal_id:
+            return await asyncio.to_thread(
+                database.principal_can_access,
+                principal_type,
+                principal_id,
+                server_name,
+            )
+        return False
 
     return check

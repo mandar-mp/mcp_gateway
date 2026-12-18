@@ -13,6 +13,8 @@ dependencies = [
     "fastapi>=0.110,<1.0",
     "python-dotenv>=1.0,<2.0",
     "uvicorn>=0.30,<1.0",
+    "httpx>=0.27,<1.0",
+    "PyJWT[crypto]>=2.8,<3.0",
 ]
 
 [project.optional-dependencies]
@@ -21,8 +23,8 @@ notebook = ["jupyterlab>=4.0,<5.0", "httpx>=0.27,<1.0"]
 [project.scripts]
 mcp-hello-server = "mcp_gateway.servers.hello:main"
 mcp-datetime-server = "mcp_gateway.servers.datetime:main"
-mcp-gateway = "mcp_gateway.gateway:main"
-mcp-admin = "mcp_gateway.admin:main"
+mcp-gateway = "mcp_gateway.api.gateway:main"
+mcp-admin = "mcp_gateway.cli.admin:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

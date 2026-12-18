@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 
 from fastmcp import FastMCP
 
-from mcp_gateway.runtime import run_http_server
+from mcp_gateway.servers.runtime import run_http_server
 
 mcp = FastMCP("Current Date and Time Server")
 

@@ -189,6 +189,94 @@ class GatewayDatabase:
                     resource TEXT,
                     expires_at INTEGER NOT NULL
                 );
+
+                -- Federated human identities are separate from enterprise
+                -- machine credentials and hosted OAuth client registrations.
+                -- The stable provider subject is mapped by an operator to an
+                -- enterprise or citizen policy principal.
+                CREATE TABLE IF NOT EXISTS principals (
+                    principal_type TEXT NOT NULL CHECK (principal_type IN ('enterprise', 'citizen')),
+                    principal_id TEXT NOT NULL,
+                    is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+                    requests_per_minute INTEGER NOT NULL CHECK (requests_per_minute > 0),
+                    created_at INTEGER NOT NULL,
+                    PRIMARY KEY (principal_type, principal_id)
+                );
+                CREATE TABLE IF NOT EXISTS principal_server_access (
+                    principal_type TEXT NOT NULL,
+                    principal_id TEXT NOT NULL,
+                    server_name TEXT NOT NULL CHECK (server_name IN ('hello', 'datetime')),
+                    PRIMARY KEY (principal_type, principal_id, server_name),
+                    FOREIGN KEY (principal_type, principal_id)
+                        REFERENCES principals(principal_type, principal_id) ON DELETE CASCADE
+                );
+                CREATE TABLE IF NOT EXISTS external_identities (
+                    provider TEXT NOT NULL,
+                    subject TEXT NOT NULL,
+                    principal_type TEXT NOT NULL,
+                    principal_id TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    PRIMARY KEY (provider, subject),
+                    FOREIGN KEY (principal_type, principal_id)
+                        REFERENCES principals(principal_type, principal_id) ON DELETE CASCADE
+                );
+                CREATE TABLE IF NOT EXISTS principal_rate_windows (
+                    principal_type TEXT NOT NULL,
+                    principal_id TEXT NOT NULL,
+                    window_id INTEGER NOT NULL,
+                    request_count INTEGER NOT NULL,
+                    PRIMARY KEY (principal_type, principal_id)
+                );
+                CREATE TABLE IF NOT EXISTS oauth_federated_authorization_codes (
+                    code_hash TEXT PRIMARY KEY,
+                    code_json TEXT NOT NULL,
+                    oauth_client_id TEXT NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
+                    principal_type TEXT NOT NULL,
+                    principal_id TEXT NOT NULL,
+                    expires_at INTEGER NOT NULL,
+                    FOREIGN KEY (principal_type, principal_id)
+                        REFERENCES principals(principal_type, principal_id) ON DELETE CASCADE
+                );
+                CREATE TABLE IF NOT EXISTS oauth_federated_access_tokens (
+                    token_hash TEXT PRIMARY KEY,
+                    oauth_client_id TEXT NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
+                    principal_type TEXT NOT NULL,
+                    principal_id TEXT NOT NULL,
+                    scopes_json TEXT NOT NULL,
+                    resource TEXT,
+                    expires_at INTEGER NOT NULL,
+                    FOREIGN KEY (principal_type, principal_id)
+                        REFERENCES principals(principal_type, principal_id) ON DELETE CASCADE
+                );
+                CREATE TABLE IF NOT EXISTS oauth_federated_refresh_tokens (
+                    token_hash TEXT PRIMARY KEY,
+                    oauth_client_id TEXT NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
+                    principal_type TEXT NOT NULL,
+                    principal_id TEXT NOT NULL,
+                    scopes_json TEXT NOT NULL,
+                    resource TEXT,
+                    expires_at INTEGER NOT NULL,
+                    FOREIGN KEY (principal_type, principal_id)
+                        REFERENCES principals(principal_type, principal_id) ON DELETE CASCADE
+                );
+                CREATE TABLE IF NOT EXISTS meri_login_sessions (
+                    state_hash TEXT PRIMARY KEY,
+                    request_hash TEXT NOT NULL REFERENCES oauth_login_requests(request_hash) ON DELETE CASCADE,
+                    code_verifier TEXT NOT NULL,
+                    expires_at INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_federated_access_expiry
+                    ON oauth_federated_access_tokens(expires_at);
+
+                -- Import existing enterprise policies into the unified identity
+                -- policy store without changing or deleting legacy records.
+                INSERT OR IGNORE INTO principals
+                    (principal_type, principal_id, is_active, requests_per_minute, created_at)
+                SELECT 'enterprise', c.client_id, c.is_active, p.requests_per_minute, c.created_at
+                FROM clients AS c JOIN client_policies AS p ON p.client_id = c.client_id;
+                INSERT OR IGNORE INTO principal_server_access
+                    (principal_type, principal_id, server_name)
+                SELECT 'enterprise', client_id, server_name FROM client_server_access;
                 """
             )
 
@@ -218,6 +306,22 @@ class GatewayDatabase:
                 "INSERT INTO client_server_access (client_id, server_name) VALUES (?, ?)",
                 [(client_id, server) for server in sorted(allowed_servers)],
             )
+            connection.execute(
+                """INSERT INTO principals
+                   (principal_type, principal_id, is_active, requests_per_minute, created_at)
+                   VALUES ('enterprise', ?, 1, ?, ?)
+                   ON CONFLICT(principal_type, principal_id) DO UPDATE SET
+                     is_active = 1, requests_per_minute = excluded.requests_per_minute""",
+                (client_id, requests_per_minute, now),
+            )
+            connection.execute(
+                "DELETE FROM principal_server_access WHERE principal_type = 'enterprise' AND principal_id = ?",
+                (client_id,),
+            )
+            connection.executemany(
+                "INSERT INTO principal_server_access (principal_type, principal_id, server_name) VALUES ('enterprise', ?, ?)",
+                [(client_id, server) for server in sorted(allowed_servers)],
+            )
             connection.commit()
 
     def update_client_policy(
@@ -241,6 +345,18 @@ class GatewayDatabase:
                 "INSERT INTO client_server_access (client_id, server_name) VALUES (?, ?)",
                 [(client_id, server) for server in sorted(allowed_servers)],
             )
+            connection.execute(
+                "UPDATE principals SET requests_per_minute = ? WHERE principal_type = 'enterprise' AND principal_id = ?",
+                (requests_per_minute, client_id),
+            )
+            connection.execute(
+                "DELETE FROM principal_server_access WHERE principal_type = 'enterprise' AND principal_id = ?",
+                (client_id,),
+            )
+            connection.executemany(
+                "INSERT INTO principal_server_access (principal_type, principal_id, server_name) VALUES ('enterprise', ?, ?)",
+                [(client_id, server) for server in sorted(allowed_servers)],
+            )
             connection.commit()
 
     def set_client_active(self, client_id: str, is_active: bool) -> None:
@@ -258,6 +374,25 @@ class GatewayDatabase:
                 connection.execute("DELETE FROM app_tokens WHERE client_id = ?", (client_id,))
                 connection.execute("DELETE FROM oauth_access_tokens WHERE enterprise_client_id = ?", (client_id,))
                 connection.execute("DELETE FROM oauth_refresh_tokens WHERE enterprise_client_id = ?", (client_id,))
+                connection.execute(
+                    """DELETE FROM oauth_federated_authorization_codes
+                       WHERE principal_type = 'enterprise' AND principal_id = ?""",
+                    (client_id,),
+                )
+                connection.execute(
+                    """DELETE FROM oauth_federated_access_tokens
+                       WHERE principal_type = 'enterprise' AND principal_id = ?""",
+                    (client_id,),
+                )
+                connection.execute(
+                    """DELETE FROM oauth_federated_refresh_tokens
+                       WHERE principal_type = 'enterprise' AND principal_id = ?""",
+                    (client_id,),
+                )
+            connection.execute(
+                "UPDATE principals SET is_active = ? WHERE principal_type = 'enterprise' AND principal_id = ?",
+                (int(is_active), client_id),
+            )
             connection.commit()
 
     def rotate_client_secret(self, client_id: str, secret_hash: str) -> None:
@@ -344,63 +479,219 @@ class GatewayDatabase:
             ).fetchone()
         return row is not None
 
-    def consume_rate_limit(self, token: str) -> RateLimitDecision:
-        """Atomically count an authenticated HTTP request against its client policy."""
+    def configure_principal(
+        self,
+        principal_type: str,
+        principal_id: str,
+        requests_per_minute: int,
+        allowed_servers: set[str],
+    ) -> None:
+        """Create or replace one human principal's access and request policies."""
+        if principal_type not in {"enterprise", "citizen"}:
+            raise ValueError("Principal type must be 'enterprise' or 'citizen'")
+        invalid_servers = allowed_servers - ALLOWED_SERVERS
+        if invalid_servers:
+            raise ValueError(f"Unsupported MCP server name(s): {', '.join(sorted(invalid_servers))}")
+        if not principal_id.strip() or not 1 <= requests_per_minute <= 1_000_000:
+            raise ValueError("Principal ID and a positive request limit are required")
+        now = int(time.time())
+        with closing(self._connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            principal_active = 1
+            if principal_type == "enterprise":
+                exists = connection.execute(
+                    "SELECT is_active FROM clients WHERE client_id = ?", (principal_id,)
+                ).fetchone()
+                if exists is None:
+                    connection.rollback()
+                    raise ValueError(f"Unknown enterprise client: {principal_id}")
+                principal_active = exists["is_active"]
+            connection.execute(
+                """INSERT INTO principals
+                   (principal_type, principal_id, is_active, requests_per_minute, created_at)
+                   VALUES (?, ?, 1, ?, ?)
+                   ON CONFLICT(principal_type, principal_id) DO UPDATE SET
+                     is_active = 1, requests_per_minute = excluded.requests_per_minute""",
+                (principal_type, principal_id, requests_per_minute, now),
+            )
+            if principal_type == "enterprise" and not principal_active:
+                connection.execute(
+                    "UPDATE principals SET is_active = 0 WHERE principal_type = 'enterprise' AND principal_id = ?",
+                    (principal_id,),
+                )
+            connection.execute(
+                "DELETE FROM principal_server_access WHERE principal_type = ? AND principal_id = ?",
+                (principal_type, principal_id),
+            )
+            connection.executemany(
+                """INSERT INTO principal_server_access
+                   (principal_type, principal_id, server_name) VALUES (?, ?, ?)""",
+                [(principal_type, principal_id, server) for server in sorted(allowed_servers)],
+            )
+            connection.commit()
+
+    def link_external_identity(
+        self, provider: str, subject: str, principal_type: str, principal_id: str
+    ) -> None:
+        """Map a provider-verified stable subject to an operator-managed policy principal."""
+        if provider != "meri-pehchaan" or not subject.strip():
+            raise ValueError("A supported provider and non-empty subject are required")
+        with closing(self._connect()) as connection:
+            connection.execute(
+                """INSERT INTO external_identities
+                   (provider, subject, principal_type, principal_id, created_at)
+                   VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT(provider, subject) DO UPDATE SET
+                     principal_type = excluded.principal_type,
+                     principal_id = excluded.principal_id""",
+                (provider, subject, principal_type, principal_id, int(time.time())),
+            )
+
+    def set_principal_active(
+        self, principal_type: str, principal_id: str, is_active: bool
+    ) -> None:
+        """Enable or disable a federated identity and revoke its tokens on disable."""
+        with closing(self._connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            changed = connection.execute(
+                """UPDATE principals SET is_active = ?
+                   WHERE principal_type = ? AND principal_id = ?""",
+                (int(is_active), principal_type, principal_id),
+            ).rowcount
+            if not changed:
+                connection.rollback()
+                raise ValueError(f"Unknown {principal_type} principal: {principal_id}")
+            if not is_active:
+                for table in (
+                    "oauth_federated_authorization_codes",
+                    "oauth_federated_access_tokens",
+                    "oauth_federated_refresh_tokens",
+                ):
+                    connection.execute(
+                        f"DELETE FROM {table} WHERE principal_type = ? AND principal_id = ?",
+                        (principal_type, principal_id),
+                    )
+                if principal_type == "enterprise":
+                    connection.execute(
+                        "UPDATE clients SET is_active = 0 WHERE client_id = ?", (principal_id,)
+                    )
+                    connection.execute("DELETE FROM app_tokens WHERE client_id = ?", (principal_id,))
+                    connection.execute(
+                        "DELETE FROM oauth_access_tokens WHERE enterprise_client_id = ?",
+                        (principal_id,),
+                    )
+                    connection.execute(
+                        "DELETE FROM oauth_refresh_tokens WHERE enterprise_client_id = ?",
+                        (principal_id,),
+                    )
+            elif principal_type == "enterprise":
+                connection.execute(
+                    "UPDATE clients SET is_active = 1 WHERE client_id = ?", (principal_id,)
+                )
+            connection.commit()
+
+    def resolve_external_identity(self, provider: str, subject: str) -> tuple[str, str] | None:
+        """Return the active principal mapped to an authenticated provider subject."""
+        with closing(self._connect()) as connection:
+            row = connection.execute(
+                """SELECT i.principal_type, i.principal_id
+                   FROM external_identities AS i JOIN principals AS p
+                     ON p.principal_type = i.principal_type AND p.principal_id = i.principal_id
+                   WHERE i.provider = ? AND i.subject = ? AND p.is_active = 1""",
+                (provider, subject),
+            ).fetchone()
+        return (row["principal_type"], row["principal_id"]) if row else None
+
+    def principal_can_access(self, principal_type: str, principal_id: str, server_name: str) -> bool:
+        """Check whether an active federated principal may use an upstream server."""
+        with closing(self._connect()) as connection:
+            row = connection.execute(
+                """SELECT 1 FROM principal_server_access AS a JOIN principals AS p
+                   ON p.principal_type = a.principal_type AND p.principal_id = a.principal_id
+                   WHERE a.principal_type = ? AND a.principal_id = ?
+                     AND a.server_name = ? AND p.is_active = 1""",
+                (principal_type, principal_id, server_name),
+            ).fetchone()
+        return row is not None
+
+    def federated_token_identity(self, token: str) -> tuple[str, str, int] | None:
+        """Resolve an active, unexpired federated gateway token to its principal."""
+        with closing(self._connect()) as connection:
+            row = connection.execute(
+                """SELECT t.principal_type, t.principal_id, t.expires_at
+                   FROM oauth_federated_access_tokens AS t JOIN principals AS p
+                     ON p.principal_type = t.principal_type AND p.principal_id = t.principal_id
+                   WHERE t.token_hash = ? AND t.expires_at > ? AND p.is_active = 1""",
+                (hash_token(token), int(time.time())),
+            ).fetchone()
+        if row:
+            return row["principal_type"], row["principal_id"], row["expires_at"]
+        return None
+
+    def consume_principal_rate_limit(
+        self, principal_type: str, principal_id: str
+    ) -> RateLimitDecision:
+        """Atomically count a signed-in person's requests against their own policy."""
         now = int(time.time())
         window_id = now // RATE_WINDOW_SECONDS
         retry_after = RATE_WINDOW_SECONDS - (now % RATE_WINDOW_SECONDS)
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
-            row = connection.execute(
-                """SELECT t.client_id, t.expires_at, c.is_active, p.requests_per_minute
-                   FROM app_tokens AS t
-                   JOIN clients AS c ON c.client_id = t.client_id
-                   JOIN client_policies AS p ON p.client_id = c.client_id
-                   WHERE t.token_hash = ?
-                   UNION ALL
-                   SELECT t.enterprise_client_id AS client_id, t.expires_at,
-                          c.is_active, p.requests_per_minute
-                   FROM oauth_access_tokens AS t
-                   JOIN clients AS c ON c.client_id = t.enterprise_client_id
-                   JOIN client_policies AS p ON p.client_id = c.client_id
-                   WHERE t.token_hash = ?""",
-                (hash_token(token), hash_token(token)),
+            principal = connection.execute(
+                """SELECT requests_per_minute FROM principals
+                   WHERE principal_type = ? AND principal_id = ? AND is_active = 1""",
+                (principal_type, principal_id),
             ).fetchone()
-            if row is None or row["expires_at"] <= now or not row["is_active"]:
+            if principal is None:
                 connection.rollback()
                 return RateLimitDecision(known_token=False, allowed=False)
-
             current = connection.execute(
-                "SELECT window_id, request_count FROM client_rate_windows WHERE client_id = ?",
-                (row["client_id"],),
+                """SELECT window_id, request_count FROM principal_rate_windows
+                   WHERE principal_type = ? AND principal_id = ?""",
+                (principal_type, principal_id),
             ).fetchone()
             count = current["request_count"] if current and current["window_id"] == window_id else 0
-            if count >= row["requests_per_minute"]:
+            if count >= principal["requests_per_minute"]:
                 connection.rollback()
-                return RateLimitDecision(
-                    known_token=True, allowed=False, retry_after=retry_after
-                )
-
+                return RateLimitDecision(True, False, retry_after)
             connection.execute(
-                """INSERT INTO client_rate_windows (client_id, window_id, request_count)
-                   VALUES (?, ?, 1)
-                   ON CONFLICT(client_id) DO UPDATE SET
+                """INSERT INTO principal_rate_windows
+                   (principal_type, principal_id, window_id, request_count) VALUES (?, ?, ?, 1)
+                   ON CONFLICT(principal_type, principal_id) DO UPDATE SET
                      window_id = excluded.window_id,
-                     request_count = CASE
-                       WHEN client_rate_windows.window_id = excluded.window_id
-                       THEN client_rate_windows.request_count + 1
-                       ELSE 1
-                     END""",
-                (row["client_id"], window_id),
+                     request_count = CASE WHEN principal_rate_windows.window_id = excluded.window_id
+                       THEN principal_rate_windows.request_count + 1 ELSE 1 END""",
+                (principal_type, principal_id, window_id),
             )
             connection.commit()
-            return RateLimitDecision(known_token=True, allowed=True)
+            return RateLimitDecision(True, True)
         except Exception:
             connection.rollback()
             raise
         finally:
             connection.close()
+
+    def consume_rate_limit(self, token: str) -> RateLimitDecision:
+        """Count a valid federated user's request against that principal's policy."""
+        federated_identity = self._federated_access_identity(token)
+        if federated_identity is not None:
+            principal_type, principal_id = federated_identity
+            return self.consume_principal_rate_limit(principal_type, principal_id)
+        return RateLimitDecision(known_token=False, allowed=False)
+
+    def _federated_access_identity(self, token: str) -> tuple[str, str] | None:
+        """Look up an unexpired federated token without accepting inactive principals."""
+        now = int(time.time())
+        with closing(self._connect()) as connection:
+            row = connection.execute(
+                """SELECT t.principal_type, t.principal_id
+                   FROM oauth_federated_access_tokens AS t JOIN principals AS p
+                     ON p.principal_type = t.principal_type AND p.principal_id = t.principal_id
+                   WHERE t.token_hash = ? AND t.expires_at > ? AND p.is_active = 1""",
+                (hash_token(token), now),
+            ).fetchone()
+        return (row["principal_type"], row["principal_id"]) if row else None
 
     def consume_token_exchange_limit(self, remote_address: str) -> RateLimitDecision:
         """Limit credential exchange attempts by source address without storing the IP."""
@@ -440,13 +731,27 @@ class GatewayDatabase:
         finally:
             connection.close()
 
-    def consume_public_rate_limit(self, remote_address: str) -> RateLimitDecision:
-        """Limit anonymous public MCP traffic by a non-reversible address hash."""
+    def consume_public_rate_limit(
+        self, remote_address: str, token: str | None = None
+    ) -> RateLimitDecision:
+        """Apply the signed-in principal limit or the anonymous address limit."""
+        if token:
+            identity = self.federated_token_identity(token)
+            if identity is not None:
+                principal_type, principal_id, _ = identity
+                return self.consume_principal_rate_limit(principal_type, principal_id)
+            return RateLimitDecision(known_token=False, allowed=False)
+
         now = int(time.time())
         window_id = now // RATE_WINDOW_SECONDS
         retry_after = RATE_WINDOW_SECONDS - (now % RATE_WINDOW_SECONDS)
         peer_hash = hashlib.sha256(remote_address.encode("utf-8")).hexdigest()
-        max_requests = 60
+        try:
+            max_requests = int(os.getenv("PUBLIC_ANONYMOUS_RATE_LIMIT_PER_MINUTE", "60"))
+        except ValueError as exc:
+            raise ValueError("PUBLIC_ANONYMOUS_RATE_LIMIT_PER_MINUTE must be an integer") from exc
+        if not 1 <= max_requests <= 1_000_000:
+            raise ValueError("PUBLIC_ANONYMOUS_RATE_LIMIT_PER_MINUTE must be between 1 and 1000000")
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")

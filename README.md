@@ -1,13 +1,8 @@
 # FastMCP Gateway
 
-A beginner-friendly Python example of an MCP gateway. The gateway connects two MCP servers (hello and current date/time), exposes public and protected MCP endpoints, and applies SQLite-backed enterprise access and rate policies.
+A beginner-friendly Python example of an MCP gateway. It connects two MCP servers (hello and current date/time), exposes separate public and protected MCP endpoints, and applies SQLite-backed citizen and enterprise access and rate policies.
 
-This project demonstrates two different enterprise login patterns:
-
-1. A **custom application** keeps its enterprise secret on its own backend and exchanges it for a short-lived gateway token.
-2. A **hosted MCP application** uses OAuth authorization code with PKCE. The gateway opens an interactive sign-in page and asks the user for the enterprise credentials. The hosted product does not receive the enterprise secret.
-
-In this setup, the gateway is the OAuth authorization server for hosted apps. The enterprise ID and secret are the identity it verifies. This is organization-level identity: it does not identify which individual employee signed in.
+This project supports enterprise users and citizens through custom MCP clients and hosted MCP applications. Public tools work without identity-provider sign-in under an anonymous rate limit. Protected tools require an interactive Meri Pehchaan sign-in, after which the gateway applies administrator-managed principal and tool policies.
 
 ## 1. What runs, and what the gateway exposes
 
@@ -17,10 +12,10 @@ In this setup, the gateway is the OAuth authorization server for hosted apps. Th
 | Date/time MCP server | 8002 | Provides `current_datetime` in UTC |
 | MCP gateway | 8000 | Exposes tools and applies authentication and enterprise policies |
 
-The gateway creates two MCP connections:
+The gateway exposes two MCP connections:
 
-- `/mcp/public` exposes only `hello_hello_world`. It does not require an access token. The gateway still applies an anonymous rate limit.
-- `/mcp` exposes the protected hello and date/time tools. A valid token is required. The gateway checks the enterprise's server-access and request-rate policies before allowing access.
+- `/mcp/public/` exposes only `hello_hello_world`. It does not require an identity-provider sign-in. The gateway applies an anonymous rate limit, or a mapped principal's limit when a valid optional bearer token is supplied.
+- `/mcp/` exposes protected hello and date/time tools. A valid gateway token from the Meri Pehchaan OAuth flow is required. The gateway checks the signed-in citizen or enterprise principal's server-access and request-rate policies.
 
 The protected gateway prefixes tool names with the upstream server name: `hello_hello_world` and `datetime_current_datetime`.
 
@@ -28,44 +23,51 @@ The protected gateway prefixes tool names with the upstream server name: `hello_
 
 | Path | What it is for |
 | --- | --- |
-| `POST /oauth/token` | Custom application's OAuth `client_credentials` token exchange. |
-| `POST /api/v1/token` | Older JSON token exchange retained for existing custom clients. |
 | OAuth metadata endpoint(s) | Describe the gateway authorization server and protected MCP resource so OAuth clients can find the right URLs. FastMCP publishes the standard metadata. |
 | `POST /register` | Dynamic client registration: a hosted application registers its OAuth client details and callback URL. |
-| `GET /authorize` | Starts authorization. FastMCP validates the hosted client's request and sends the browser to the gateway sign-in page. |
-| `POST /token` | OAuth token endpoint used by hosted apps to exchange a one-time authorization code, or rotate a refresh token. This is distinct from the custom app endpoint `/oauth/token`. |
+| `GET /authorize` | Starts OAuth Authorization Code with PKCE and sends the browser to Meri Pehchaan. |
+| `POST /token` | Exchanges an authorization code or rotates a refresh token. |
 | `POST /revoke` | Revokes an OAuth access or refresh token when the hosted client signs out or discards it. |
-| `GET /oauth/enterprise-login` | Shows the gateway's enterprise sign-in form during hosted-app authorization. |
-| `POST /oauth/enterprise-login` | Checks submitted enterprise credentials and continues the OAuth flow. |
-| `/mcp` | Protected MCP endpoint. It expects a bearer access token. |
-| `/mcp/public` | Public MCP endpoint with the hello tool only. |
+| `GET /oauth/meri-pehchaan/login` | Starts the gateway-to-Meri-Pehchaan authorization-code handoff. |
+| `GET /oauth/meri-pehchaan/callback` | Receives the provider authorization code, validates identity, and resumes gateway OAuth. |
+| `POST /oauth/token`, `POST /api/v1/token` | Retired machine-token endpoints. They return `unsupported_grant_type`; protected access requires a user authorization-code flow. |
+| `/mcp/` | Protected MCP endpoint. It expects a bearer access token. |
+| `/mcp/public/` | Public MCP endpoint with the hello tool only. |
 | `GET /health` | Basic liveness check. |
 
-The OAuth paths above are provided by FastMCP at the gateway origin. The metadata path can include the MCP resource path depending on the server's mounted URL; clients should discover it instead of hard-coding metadata URLs. A hosted MCP client normally discovers the authorization server from the protected resource metadata; configure the client with the MCP URL, such as `https://gateway.example.com/mcp`, and use its built-in OAuth setup. The exact setup screen depends on the hosted product.
+The OAuth paths above are provided by FastMCP at the gateway origin. The metadata path can include the MCP resource path depending on the server's mounted URL; clients should discover it instead of hard-coding metadata URLs. Hosted MCP clients discover OAuth from the protected MCP URL, such as `https://gateway.example.com/mcp`, and use the product's built-in OAuth setup.
 
 ## 3. Project layout
 
+The Python source uses packages grouped by responsibility. Deployment and tool configuration files remain at the repository root so local development and Docker Compose use the same settings.
+
 ```text
 .
-├── src/mcp_gateway/
-│   ├── admin.py             # Operator CLI to create clients and change policies
-│   ├── auth.py              # Per-tool access policy checks
-│   ├── config.py            # Environment configuration and validation
-│   ├── database.py          # SQLite schema, credentials, tokens, and policies
-│   ├── gateway.py           # MCP endpoints, custom token APIs, and app startup
-│   ├── oauth_provider.py    # Hosted-app OAuth authorization server and sign-in page
-│   ├── rate_limit.py        # SQLite-backed HTTP rate limiting
-│   ├── runtime.py           # Shared upstream server startup
-│   └── servers/
-│       ├── hello.py         # Hello MCP server
-│       └── datetime.py      # Current date/time MCP server
-├── notebooks/
-│   └── authentication_scenarios.ipynb  # Commented custom MCP agent examples
-├── compose.yaml             # Three-service local deployment with persistent DB
-├── Dockerfile
-├── pyproject.toml
-└── .env.example
+|-- src/mcp_gateway/
+|   |-- api/gateway.py           # FastAPI app, MCP mounts, OAuth routes
+|   |-- auth/
+|   |   |-- authorization.py     # Per-tool access policy
+|   |   |-- meri_pehchaan.py     # Provider OAuth/OIDC integration
+|   |   `-- oauth_provider.py    # Gateway OAuth authorization server
+|   |-- cli/admin.py             # mcp-admin operator command
+|   |-- middleware/rate_limit.py # Public and authenticated request limits
+|   |-- servers/                 # Upstream MCP services and shared runtime
+|   |-- storage/database.py      # SQLite schema and persistence
+|   |-- config.py                # Environment loading and validation
+|   |-- gateway.py               # Backward-compatible gateway import
+|   `-- admin.py                 # Backward-compatible admin import
+|-- notebooks/authentication_scenarios.ipynb
+|-- data/                        # Local SQLite data (created at runtime)
+|-- .env                         # Local settings and secrets; do not commit
+|-- .env.example                 # Safe configuration template
+|-- compose.yaml                 # Three-service deployment configuration
+|-- Dockerfile
+`-- pyproject.toml                # Dependencies, package discovery, CLI entries
 ```
+
+The main dependency direction is: API and CLI layers call authentication, middleware, and storage components; MCP service modules share the server runtime and configuration. Database access stays in `storage`, while OAuth and tool authorization stay in `auth`.
+
+The detailed flow for public tools, protected tools, enterprise clients, and citizens is in [authentication mechanism.md](authentication%20mechanism.md).
 
 ## 4. Install and run locally
 
@@ -103,129 +105,100 @@ python -m pip install -e ".[notebook]"
 jupyter lab
 ```
 
-Open `notebooks/authentication_scenarios.ipynb`. It uses FastMCP's Python client as a small custom agent to list and call tools. Set `MCP_CLIENT_ID` and `MCP_CLIENT_SECRET` in the notebook process environment for the client-credentials example. The hosted OAuth example opens an interactive browser sign-in and is intended to be run when a browser can reach the gateway.
+Open `notebooks/authentication_scenarios.ipynb`. It demonstrates anonymous public access and the custom/hosted OAuth Authorization Code with PKCE flow. Protected examples require Meri Pehchaan onboarding, an operator-managed identity mapping, and a browser that can reach the gateway and identity provider.
 
-## 5. Create an enterprise client and its policies
+## 5. Create policy principals and map Meri Pehchaan identities
 
-An operator creates enterprise client credentials with `mcp-admin`. The command also creates the client's policies in SQLite:
+The gateway does not infer enterprise membership from a citizen identity token. An operator links each verified Meri Pehchaan `sub` claim to a policy principal. This lets the gateway apply separate enterprise and citizen tool permissions and request limits.
 
-- **Allowed MCP servers:** `hello` and/or `datetime`.
-- **Request limit:** maximum authenticated MCP HTTP requests per minute.
-
-For example, create a client allowed to use both upstream services, with a limit of 60 requests per minute:
+Create an enterprise principal. The command creates a gateway policy record; it does not issue a human login password or require an enterprise secret:
 
 ```powershell
-mcp-admin create-client --client-id sample-app --requests-per-minute 60 --allow-server hello --allow-server datetime
+mcp-admin create-enterprise --client-id acme --requests-per-minute 120 --allow-server hello --allow-server datetime
 ```
 
-The CLI generates a random client secret and displays it once. Save it in a secret manager. The database stores a salted PBKDF2 hash of the secret, not the original. Do not put the secret in source control, logs, or a browser application's source. If you omit all `--allow-server` options, the client starts with no upstream access.
-
-Change a client's policies later. This example allows only the hello service and raises the limit to 120 requests per minute:
+Create a citizen principal and set its policies:
 
 ```powershell
-mcp-admin set-policy --client-id sample-app --requests-per-minute 120 --allow-server hello
+mcp-admin set-principal-policy --principal-type citizen --principal-id citizen-001 --requests-per-minute 30 --allow-server hello
 ```
 
-Rotate a secret or disable a client to revoke its active tokens. Enable a disabled client again with:
+Link a verified Meri Pehchaan subject to one of those principals. Obtain the exact stable `sub` through an approved enrollment or identity administration process. Do not copy an unverified claim from an unsigned or decoded-only token:
 
 ```powershell
-mcp-admin rotate-secret --client-id sample-app
-mcp-admin disable-client --client-id sample-app
-mcp-admin enable-client --client-id sample-app
+mcp-admin link-identity --subject '<verified-sub>' --principal-type enterprise --principal-id acme
+mcp-admin link-identity --subject '<verified-sub>' --principal-type citizen --principal-id citizen-001
 ```
 
-## 6. Enterprise flow for custom applications
+A subject must be linked before that user can sign in for protected tools. Disabling a principal revokes its federated gateway tokens:
 
-Use this flow when a custom application's **backend** can safely store the enterprise secret. Never put the secret in a browser or mobile app: those applications cannot keep it private.
-
-### Step 1: Exchange the secret for a token
-
-The application sends a form-encoded OAuth request. HTTP Basic authentication carries the client ID and secret:
-
-```sh
-curl --fail-with-body \
-  -u 'sample-app:<stored-secret>' \
-  -H 'Content-Type: application/x-www-form-urlencoded' \
-  --data 'grant_type=client_credentials' \
-  https://gateway.example.com/oauth/token
+```powershell
+mcp-admin set-principal-active --principal-type citizen --principal-id citizen-001 --active false
+mcp-admin disable-client --client-id acme
 ```
 
-The gateway checks the credentials against SQLite and returns an opaque bearer token with a five-minute lifetime. “Opaque” means the application treats the token as a random string; it does not decode it. The gateway stores only a hash of the token.
+## 6. Custom apps: protected tools
 
-### Step 2: Send the token with MCP requests
+A custom app such as LangGraph or CrewAI must support OAuth 2.0 Authorization Code with PKCE and a browser callback for human sign-in. The custom app is the OAuth client; the gateway is its authorization server and signs the user in through Meri Pehchaan.
 
-The custom application sends the token in the HTTP `Authorization` header:
+1. The app discovers the gateway's OAuth metadata from its protected MCP URL. It should follow the metadata links instead of hard-coding OAuth endpoint locations.
+2. The app registers itself using the gateway's Dynamic Client Registration endpoint (`POST /register`) if it does not already have a client registration.
+3. When the user chooses a protected feature, the app starts Authorization Code with PKCE and redirects the browser to the gateway's authorization endpoint (`GET /authorize`).
+4. The gateway redirects the browser to Meri Pehchaan (`GET <partner-authorize-url>`). The user signs in there. The gateway uses the registered partner callback and exchanges the provider code server-to-server (`POST <partner-token-url>`).
+5. The gateway validates the ID token signature, issuer, audience, expiry, and subject using the configured partner JWKS URL. It maps the verified subject to an active enterprise or citizen principal and checks that principal's policy.
+6. The gateway redirects a one-time authorization code to the custom app's registered callback. The app redeems it, including its PKCE verifier, at the gateway's OAuth token endpoint (`POST /token`). The gateway issues its own short-lived access token and a rotating refresh token.
+7. The app connects to the protected MCP endpoint (`/mcp/`) with `Authorization: Bearer <gateway-access-token>`. The gateway checks the token, principal status, per-principal rate limit, and requested tool's server policy.
+8. When the access token expires, the app uses the refresh-token grant at `POST /token`. It stores the newly rotated refresh token. After the refresh token expires or is revoked, the user must authorize again; an existing Meri Pehchaan SSO browser session may avoid another credential prompt.
 
-```sh
-curl -H 'Authorization: Bearer <access-token>' \
-  -H 'Content-Type: application/json' \
-  -H 'Accept: application/json, text/event-stream' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
-  https://gateway.example.com/mcp
-```
+## 7. Hosted apps: protected tools
 
-The gateway verifies the token, looks up the enterprise policies, and returns only tools the enterprise is allowed to use. Each tool call is checked again, so a caller cannot bypass policy by guessing a hidden tool name. When the token expires, the custom application repeats Step 1.
+Hosted apps such as Claude or ChatGPT follow the same gateway OAuth flow. They use Dynamic Client Registration, Authorization Code with PKCE, the gateway token endpoint, and the same protected MCP endpoint. The gateway redirects the user's browser to Meri Pehchaan and applies the principal mapping and policies after verifying the returned ID token.
 
-The `client_credentials` grant represents the enterprise application/account. It is not a sign-in for a particular employee.
+The hosted vendor receives a gateway access token, not the user's Meri Pehchaan password or raw provider ID token. The gateway access token identifies the enterprise or citizen principal; the hosted application's OAuth client ID identifies which app obtained the token.
 
-## 7. Enterprise flow for hosted MCP applications
+The gateway issues access tokens for five minutes and refresh tokens for up to 30 days. Refresh tokens rotate on use. Meri Pehchaan may reuse the user's existing SSO session, and gateway refresh tokens avoid sending the user back through sign-in on every connection. A new Meri Pehchaan authorization is needed when the refresh session expires, is revoked, or the client requires reauthentication.
 
-Hosted apps often run on a vendor's servers, so the end user cannot safely give them the enterprise secret. These clients use an interactive OAuth flow instead.
+## 8. Public tools: no Meri Pehchaan sign-in
 
-### What happens during hosted sign-in
+Public tools are on a separate MCP endpoint (`/mcp/public/`). A citizen or enterprise user can connect to it without OAuth discovery, a gateway token, or Meri Pehchaan sign-in. The endpoint exposes only tools explicitly published as public. Anonymous requests are rate-limited by source address using `PUBLIC_ANONYMOUS_RATE_LIMIT_PER_MINUTE` (60 per minute by default).
 
-1. Add the protected gateway MCP URL to the hosted product, for example `https://gateway.example.com/mcp`.
-2. The hosted app discovers the gateway's OAuth authorization server and registers itself as an OAuth client. This registration describes the hosted application and its callback URL; it is separate from the enterprise client ID.
-3. The hosted app starts authorization-code login with PKCE. PKCE is a proof that the application redeeming the authorization code is the same application that started the login. It helps prevent stolen authorization codes from being reused.
-4. A browser opens the gateway's enterprise sign-in page. The user enters the enterprise client ID and secret there. The secret goes to the gateway over HTTPS; it is not entered into the hosted app's MCP settings.
-5. The gateway checks the credentials and redirects a short-lived, one-use authorization code back to the registered hosted-app callback.
-6. The hosted app exchanges that code for an access token. The access token lasts five minutes. A refresh token can be exchanged for a new access token without asking the user to sign in again; refresh tokens rotate when used.
-7. The hosted app sends the access token with MCP calls. The gateway applies the same enterprise server-access and rate-limit policies as it does for a custom app.
+If an app already has a valid gateway token, it may send that optional bearer token to `/mcp/public/`. The gateway then applies the associated enterprise or citizen principal's rate limit instead of the anonymous address bucket. An invalid bearer token receives `401`; omit the Authorization header for anonymous public use. Signed-in access to public tools does not grant access to protected tools.
 
-To make the hosted flow work outside your development computer, deploy the gateway behind HTTPS and set `GATEWAY_PUBLIC_URL` to its externally reachable origin, without a trailing path. For example:
+When a user selects a protected feature, the application must start the OAuth/Meri Pehchaan flow above and call `/mcp/` using its gateway token. Public and protected tools are not mixed on one endpoint, so a caller cannot use the anonymous endpoint to discover or invoke protected tools.
+
+## 9. Meri Pehchaan configuration and onboarding
+
+Register the gateway as an approved Meri Pehchaan application before enabling protected sign-in. The official partner specification documents OAuth 2.0 Authorization Code, PKCE, and an `openid` scope that returns an ID token. Its service-specific authorization and token URLs, callback registration, client credentials, issuer, and signing-key/JWKS details must come from the approved partner integration package. [Meri Pehchaan API specification](https://meripehchaan.gov.in/assets/img/chose/Meri_Pehchaan%20API_Specificationv1.pdf), [Meri Pehchaan application onboarding](https://meripehchaan.gov.in/applicationonboarding)
+
+Set the provider values in the deployment environment or local `.env` file. Never commit the client secret. `MERI_PEHCHAAN_CALLBACK_URL` must exactly match `GATEWAY_PUBLIC_URL` plus `/oauth/meri-pehchaan/callback`; both must use the public HTTPS origin in production.
 
 ```dotenv
-GATEWAY_PUBLIC_URL=https://gateway.example.com
+MERI_PEHCHAAN_ENABLED=true
+MERI_PEHCHAAN_AUTHORIZATION_URL=https://<assigned-host>.meripehchaan.gov.in/public/oauth2/1/authorize
+MERI_PEHCHAAN_TOKEN_URL=https://<assigned-host>.meripehchaan.gov.in/public/oauth2/2/token
+MERI_PEHCHAAN_CALLBACK_URL=https://gateway.example.com/oauth/meri-pehchaan/callback
+MERI_PEHCHAAN_CLIENT_ID=<partner-client-id>
+MERI_PEHCHAAN_CLIENT_SECRET=<partner-client-secret>
+MERI_PEHCHAAN_ISSUER=<exact-issuer-from-partner-configuration>
+MERI_PEHCHAAN_JWKS_URL=<HTTPS-signing-key-endpoint-from-partner-configuration>
 ```
 
-The hosted MCP product must support OAuth authorization code with PKCE and dynamic client registration. Hosted product configuration screens differ, so follow its instructions for connecting to an OAuth-protected MCP server. Keep the enterprise secret only with the enterprise operator and gateway sign-in flow.
+The gateway fails closed for protected sign-in if Meri Pehchaan is disabled, misconfigured, cannot validate the ID token, or returns a subject with no active policy mapping. Public tools remain available without provider configuration. Meri Pehchaan identifies a person; it does not by itself assert which enterprise policy that person belongs to. The administrator-managed mapping is the gateway's explicit authorization decision.
+## 10. How the gateway policies work
 
-### Important identity limitation
-
-The current gateway verifies the enterprise's shared client ID and secret. Therefore, it knows which **enterprise account** has access, but it cannot tell which employee entered the credentials. The gateway's tool and rate policies are applied to that enterprise. For individual employee sign-in, per-person audit logs, or employee offboarding, connect a real enterprise identity provider such as the organization's SSO system instead of sharing one enterprise secret with employees.
-
-## 8. Public tools and citizen access
-
-The public hello tool can be used without a token or anonymous credential:
-
-```sh
-curl -H 'Content-Type: application/json' \
-  -H 'Accept: application/json, text/event-stream' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
-  https://gateway.example.com/mcp/public
-```
-
-Public and protected tools use separate MCP endpoints. This keeps the public endpoint limited to the explicitly public hello tool while the protected endpoint requires authentication. Anonymous public access is still rate limited to reduce accidental or abusive traffic.
-
-Citizen sign-in for protected tools is not implemented yet. Meri Pehchaan partner onboarding has not been completed, so the project does not have the approved integration endpoints, credentials, or token-verification details. Do not treat an unverified or merely decoded identity token as proof of a citizen's identity. After onboarding, the integration must validate the provider's signature, issuer, audience, expiry, and other official requirements before issuing a gateway token. See the [official Meri Pehchaan API specification](https://meripehchaan.gov.in/assets/img/chose/Meri_Pehchaan%20API_Specificationv1.pdf).
-
-Until that citizen integration exists, citizens can use the anonymous public hello tool; protected tools require enterprise credentials through one of the flows above.
-
-## 9. How the gateway policies work
-
-- **Authentication:** access tokens are random bearer strings. SQLite stores token hashes. Unknown, expired, revoked, or disabled-enterprise tokens are rejected.
-- **Five-minute access tokens:** both custom and hosted enterprise access tokens last five minutes. Custom applications obtain another token with client credentials. Hosted apps can use their rotating refresh token.
-- **Server access:** SQLite records whether each enterprise may use the hello and/or date/time MCP server. The gateway hides disallowed tools during tool discovery and denies direct attempts to call them.
-- **Enterprise rate limit:** `requests_per_minute` counts HTTP requests to the authenticated MCP endpoint, including initialization and tool discovery as well as tool calls. Exceeding the configured limit returns HTTP 429 with a `Retry-After` header.
-- **Public rate limit:** `/mcp/public` permits up to 60 requests per source address per minute. The database stores a hash of the address rather than the address itself.
-- **Credential attempt limit:** token and hosted sign-in attempts are limited to 20 per source address per minute. A failed login uses a generic error so callers cannot tell whether an enterprise ID exists.
-- **Live policy changes:** access and rate policies are checked against SQLite during requests, so policy changes apply to already-issued tokens. Disabling an enterprise revokes its tokens.
+- **Authentication:** gateway access tokens are random bearer strings. SQLite stores their hashes. Unknown, expired, revoked, or disabled-principal tokens are rejected.
+- **Five-minute access tokens:** custom and hosted apps use the same OAuth Authorization Code with PKCE flow and receive short-lived access tokens plus rotating refresh tokens. There is no client-credentials bypass for protected human tools.
+- **Principal and tool access:** an operator maps a verified Meri Pehchaan subject to an active `enterprise` or `citizen` principal. SQLite policies determine which upstream servers' tools that principal can discover and call.
+- **Principal rate limit:** `requests_per_minute` counts HTTP requests to authenticated MCP endpoints, including initialization and tool discovery. Enterprise and signed-in citizen principals can have different limits.
+- **Anonymous public rate limit:** `/mcp/public/` permits the configured `PUBLIC_ANONYMOUS_RATE_LIMIT_PER_MINUTE` (60 by default) per source address. A valid optional gateway bearer instead uses its mapped principal's limit.
+- **Sign-in attempt limit:** Meri Pehchaan sign-in attempts are limited per source address. A failed identity check does not expose provider tokens or responses in the browser page.
+- **Live policy changes:** principal status, tool access, and rate policies are checked against SQLite during requests, so updates apply to existing tokens. Disabling a principal invalidates its access and refresh tokens.
 
 The default rate-limit windows use SQLite and are suitable for a single gateway instance with a persistent local volume. SQLite is not a shared policy store for a multi-node deployment; use a shared database and rate-limit service if you scale to multiple gateway instances.
 
 When the gateway is behind a reverse proxy, it normally sees the proxy's address as the source. Apply network-level rate limiting at the proxy as well. Forwarded client-address headers should only be trusted when the proxy is configured to overwrite them; otherwise a caller could forge them.
 
-## 10. Run with Docker Compose
+## 11. Run with Docker Compose
 
 Build and start all three services:
 
@@ -236,14 +209,14 @@ docker compose up --build -d
 By default only the gateway is published, bound to `127.0.0.1:8000`; the upstream MCP servers stay on the private Compose network. SQLite is persisted in the `gateway-data` volume. Create an enterprise client inside the gateway container:
 
 ```sh
-docker compose exec gateway mcp-admin create-client --client-id sample-app --requests-per-minute 60 --allow-server hello --allow-server datetime
+docker compose exec gateway mcp-admin create-enterprise --client-id acme --requests-per-minute 120 --allow-server hello --allow-server datetime
 ```
 
 Stop the services with `docker compose down`. The database volume remains. Keep it if you want to retain clients and policies. Remove it only when you intend to delete that data.
 
 For hosted apps, terminate TLS at a reverse proxy or load balancer, set `GATEWAY_PUBLIC_URL` to the public HTTPS URL, and publish the gateway through that proxy. The default Compose port is localhost-only. Change `GATEWAY_BIND_ADDRESS` only when the host firewall and TLS proxy control external access. The gateway and its sign-in page must not receive enterprise credentials over public plain HTTP.
 
-## 11. Configuration reference
+## 12. Configuration reference
 
 Set values in `.env` for local development or in the deployment environment. Environment variables take precedence over `.env` values.
 
@@ -258,5 +231,14 @@ Set values in `.env` for local development or in the deployment environment. Env
 | `DATETIME_MCP_URL` | `http://127.0.0.1:8002/mcp` | Date/time upstream URL used by the gateway |
 | `DATABASE_PATH` | `data/gateway.sqlite3` | SQLite database path |
 | `GATEWAY_BIND_ADDRESS` | `127.0.0.1` | Host-side address used by Docker Compose to publish the gateway |
+| `PUBLIC_ANONYMOUS_RATE_LIMIT_PER_MINUTE` | `60` | Anonymous request limit for the public MCP endpoint |
+| `MERI_PEHCHAAN_ENABLED` | `false` | Enables the configured Meri Pehchaan OIDC sign-in flow |
+| `MERI_PEHCHAAN_AUTHORIZATION_URL` | unset | Authorization endpoint assigned during partner onboarding |
+| `MERI_PEHCHAAN_TOKEN_URL` | unset | Token endpoint assigned during partner onboarding |
+| `MERI_PEHCHAAN_CALLBACK_URL` | unset | Public HTTPS callback registered for the gateway |
+| `MERI_PEHCHAAN_CLIENT_ID` | unset | Gateway's provider client identifier |
+| `MERI_PEHCHAAN_CLIENT_SECRET` | unset | Gateway's provider client secret; keep in a secret store |
+| `MERI_PEHCHAAN_ISSUER` | unset | Exact OIDC issuer assigned during partner onboarding |
+| `MERI_PEHCHAAN_JWKS_URL` | unset | HTTPS signing-key URL assigned during partner onboarding |
 
 The upstream MCP servers do not authenticate requests. Keep them on a private network reachable only by the gateway.
