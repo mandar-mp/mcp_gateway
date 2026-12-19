@@ -25,11 +25,11 @@ The protected gateway prefixes tool names with the upstream server name: `hello_
 | --- | --- |
 | OAuth metadata endpoint(s) | Describe the gateway authorization server and protected MCP resource so OAuth clients can find the right URLs. FastMCP publishes the standard metadata. |
 | `POST /register` | Dynamic client registration: a hosted application registers its OAuth client details and callback URL. |
-| `GET /authorize` | Starts OAuth Authorization Code with PKCE and sends the browser to Meri Pehchaan. |
+| `GET /authorize` | Starts Authorization Code with PKCE. Scope `mcp:public` selects the enterprise IdP; scope `mcp:tools` selects Meri Pehchaan. |
 | `POST /token` | Exchanges an authorization code or rotates a refresh token. |
 | `POST /revoke` | Revokes an OAuth access or refresh token when the hosted client signs out or discards it. |
-| `GET /oauth/meri-pehchaan/login` | Starts the gateway-to-Meri-Pehchaan authorization-code handoff. |
-| `GET /oauth/meri-pehchaan/callback` | Receives the provider authorization code, validates identity, and resumes gateway OAuth. |
+| `GET /oauth/meri-pehchaan/login` and `/oauth/meri-pehchaan/callback` | Sign in through Meri Pehchaan for protected tools. |
+| `GET /oauth/enterprise-idp/login` and `/oauth/enterprise-idp/callback` | Sign in through the configured enterprise OIDC provider for enterprise-specific public-tool policies. |
 | `POST /oauth/token`, `POST /api/v1/token` | Retired machine-token endpoints. They return `unsupported_grant_type`; protected access requires a user authorization-code flow. |
 | `/mcp/` | Protected MCP endpoint. It expects a bearer access token. |
 | `/mcp/public/` | Public MCP endpoint with the hello tool only. |
@@ -105,13 +105,13 @@ python -m pip install -e ".[notebook]"
 jupyter lab
 ```
 
-Open `notebooks/authentication_scenarios.ipynb`. It demonstrates anonymous public access and the custom/hosted OAuth Authorization Code with PKCE flow. Protected examples require Meri Pehchaan onboarding, an operator-managed identity mapping, and a browser that can reach the gateway and identity provider.
+Open `notebooks/authentication_scenarios.ipynb`. It demonstrates anonymous public access and protected OAuth with Authorization Code and PKCE. Protected examples require Meri Pehchaan onboarding and an operator-managed identity mapping. Enterprise-specific public sign-in also requires an enterprise OIDC provider configuration and tenant mapping.
 
-## 5. Create policy principals and map Meri Pehchaan identities
+## 5. Create policy principals and map identity-provider values
 
 The gateway does not infer enterprise membership from a citizen identity token. An operator links each verified Meri Pehchaan `sub` claim to a policy principal. This lets the gateway apply separate enterprise and citizen tool permissions and request limits.
 
-Create an enterprise principal. The command creates a gateway policy record; it does not issue a human login password or require an enterprise secret:
+Create an enterprise principal. The command creates a gateway policy record and does not create login credentials:
 
 ```powershell
 mcp-admin create-enterprise --client-id acme --requests-per-minute 120 --allow-server hello --allow-server datetime
@@ -130,6 +130,14 @@ mcp-admin link-identity --subject '<verified-sub>' --principal-type enterprise -
 mcp-admin link-identity --subject '<verified-sub>' --principal-type citizen --principal-id citizen-001
 ```
 
+For public-tool enterprise sign-in, map the enterprise identity provider's exact issuer and tenant ID to the enterprise principal. The tenant claim name is configurable; the gateway uses its verified issuer plus that claim as the mapping key:
+
+```powershell
+mcp-admin link-identity --provider enterprise-idp --subject 'https://idp.example.com/<issuer>|<tenant-id>' --principal-type enterprise --principal-id acme
+```
+
+This mapping is only trusted when the gateway has validated the enterprise IdP's signed ID token. Do not use a client ID or an unverified company name as the enterprise identity.
+
 A subject must be linked before that user can sign in for protected tools. Disabling a principal revokes its federated gateway tokens:
 
 ```powershell
@@ -137,32 +145,27 @@ mcp-admin set-principal-active --principal-type citizen --principal-id citizen-0
 mcp-admin disable-client --client-id acme
 ```
 
-## 6. Custom apps: protected tools
+## 6. Custom apps: public and protected tools
 
-A custom app such as LangGraph or CrewAI must support OAuth 2.0 Authorization Code with PKCE and a browser callback for human sign-in. The custom app is the OAuth client; the gateway is its authorization server and signs the user in through Meri Pehchaan.
+A custom app such as LangGraph or CrewAI can call public tools anonymously. If an enterprise user wants enterprise-specific public policies, the app starts OAuth 2.0 Authorization Code with PKCE using scope `mcp:public`. The gateway sends the browser to the configured enterprise identity provider, validates the ID token, maps its issuer and tenant to an enterprise principal, and issues a gateway token limited to public tools. The gateway's enterprise IdP client credentials stay in the gateway's environment; the app never receives them.
 
-1. The app discovers the gateway's OAuth metadata from its protected MCP URL. It should follow the metadata links instead of hard-coding OAuth endpoint locations.
-2. The app registers itself using the gateway's Dynamic Client Registration endpoint (`POST /register`) if it does not already have a client registration.
-3. When the user chooses a protected feature, the app starts Authorization Code with PKCE and redirects the browser to the gateway's authorization endpoint (`GET /authorize`).
-4. The gateway redirects the browser to Meri Pehchaan (`GET <partner-authorize-url>`). The user signs in there. The gateway uses the registered partner callback and exchanges the provider code server-to-server (`POST <partner-token-url>`).
-5. The gateway validates the ID token signature, issuer, audience, expiry, and subject using the configured partner JWKS URL. It maps the verified subject to an active enterprise or citizen principal and checks that principal's policy.
-6. The gateway redirects a one-time authorization code to the custom app's registered callback. The app redeems it, including its PKCE verifier, at the gateway's OAuth token endpoint (`POST /token`). The gateway issues its own short-lived access token and a rotating refresh token.
-7. The app connects to the protected MCP endpoint (`/mcp/`) with `Authorization: Bearer <gateway-access-token>`. The gateway checks the token, principal status, per-principal rate limit, and requested tool's server policy.
-8. When the access token expires, the app uses the refresh-token grant at `POST /token`. It stores the newly rotated refresh token. After the refresh token expires or is revoked, the user must authorize again; an existing Meri Pehchaan SSO browser session may avoid another credential prompt.
+For protected tools, the same app uses scope `mcp:tools`. The gateway sends the browser to Meri Pehchaan, validates the returned identity, maps the stable provider subject to an active citizen or enterprise principal, and issues a gateway token for protected tools. The gateway checks the token's scope, principal, rate limit, and tool policy at `/mcp/`.
 
-## 7. Hosted apps: protected tools
+For both sign-in choices, the custom app discovers OAuth metadata, registers through `POST /register` if needed, uses `GET /authorize` with PKCE, and redeems its one-time code at `POST /token`. Access tokens last five minutes; rotating refresh tokens can keep a session active for up to 30 days. Public-only tokens cannot call `/mcp/`.
 
-Hosted apps such as Claude or ChatGPT follow the same gateway OAuth flow. They use Dynamic Client Registration, Authorization Code with PKCE, the gateway token endpoint, and the same protected MCP endpoint. The gateway redirects the user's browser to Meri Pehchaan and applies the principal mapping and policies after verifying the returned ID token.
+## 7. Hosted apps: public and protected tools
 
-The hosted vendor receives a gateway access token, not the user's Meri Pehchaan password or raw provider ID token. The gateway access token identifies the enterprise or citizen principal; the hosted application's OAuth client ID identifies which app obtained the token.
+Hosted apps such as Claude or ChatGPT use the same gateway OAuth flows and never receive either identity provider's client secret. Public tools remain available without sign-in. To get enterprise-specific public policies, the hosted app must support OAuth scope `mcp:public`; the gateway then redirects the user to the enterprise IdP and returns a public-only gateway token. If the hosted product cannot request that scope, public calls use the anonymous policy.
 
-The gateway issues access tokens for five minutes and refresh tokens for up to 30 days. Refresh tokens rotate on use. Meri Pehchaan may reuse the user's existing SSO session, and gateway refresh tokens avoid sending the user back through sign-in on every connection. A new Meri Pehchaan authorization is needed when the refresh session expires, is revoked, or the client requires reauthentication.
+For protected tools, the hosted app requests scope `mcp:tools`; the gateway redirects the user to Meri Pehchaan and returns a gateway token only after the administrator-managed subject mapping succeeds. The hosted product receives a gateway token, not a provider password or raw provider ID token.
+
+The gateway issues access tokens for five minutes and refresh tokens for up to 30 days. Refresh tokens rotate on use. Identity-provider SSO may avoid another credential prompt. New sign-in is needed when the refresh session expires, is revoked, or reauthentication is required.
 
 ## 8. Public tools: no Meri Pehchaan sign-in
 
-Public tools are on a separate MCP endpoint (`/mcp/public/`). A citizen or enterprise user can connect to it without OAuth discovery, a gateway token, or Meri Pehchaan sign-in. The endpoint exposes only tools explicitly published as public. Anonymous requests are rate-limited by source address using `PUBLIC_ANONYMOUS_RATE_LIMIT_PER_MINUTE` (60 per minute by default).
+Public tools are on a separate MCP endpoint (`/mcp/public/`). Anyone can use them anonymously without signing in. Anonymous requests are rate-limited by source address using `PUBLIC_ANONYMOUS_RATE_LIMIT_PER_MINUTE` (60 per minute by default). An enterprise user can optionally sign in through the enterprise IdP to receive enterprise-specific public policies and rate limits.
 
-If an app already has a valid gateway token, it may send that optional bearer token to `/mcp/public/`. The gateway then applies the associated enterprise or citizen principal's rate limit instead of the anonymous address bucket. An invalid bearer token receives `401`; omit the Authorization header for anonymous public use. Signed-in access to public tools does not grant access to protected tools.
+The enterprise sign-in uses OAuth scope `mcp:public` and the gateway's enterprise OIDC client. The gateway validates the signed ID token, including issuer, audience, expiry, nonce, and configured tenant claim, then finds the issuer-plus-tenant mapping. It issues its own short-lived gateway token. The app sends that token to `/mcp/public/`; the gateway applies the mapped enterprise principal's rate limit. A previously issued Meri Pehchaan gateway token may also be sent optionally to use that signed-in user's policy. Public-only tokens cannot access protected tools.
 
 When a user selects a protected feature, the application must start the OAuth/Meri Pehchaan flow above and call `/mcp/` using its gateway token. Public and protected tools are not mixed on one endpoint, so a caller cannot use the anonymous endpoint to discover or invoke protected tools.
 
@@ -183,7 +186,13 @@ MERI_PEHCHAAN_ISSUER=<exact-issuer-from-partner-configuration>
 MERI_PEHCHAAN_JWKS_URL=<HTTPS-signing-key-endpoint-from-partner-configuration>
 ```
 
-The gateway fails closed for protected sign-in if Meri Pehchaan is disabled, misconfigured, cannot validate the ID token, or returns a subject with no active policy mapping. Public tools remain available without provider configuration. Meri Pehchaan identifies a person; it does not by itself assert which enterprise policy that person belongs to. The administrator-managed mapping is the gateway's explicit authorization decision.
+The gateway fails closed for protected sign-in if Meri Pehchaan is disabled, misconfigured, cannot validate the ID token, or returns a subject with no active policy mapping. Meri Pehchaan identifies a person; the administrator-managed mapping determines the citizen or enterprise policy.
+
+## Enterprise identity provider configuration
+
+Enterprise public-tool sign-in is optional. Until the organization selects an OIDC provider and supplies its integration values, leave `ENTERPRISE_IDP_ENABLED=false`. The enterprise IdP client ID and secret below belong only to the gateway's confidential OIDC client and must be stored in a deployment secret manager. They are never given to custom or hosted MCP apps. Configure the provider's exact issuer, HTTPS endpoints, signing-key URL, and tenant claim with the identity administrator. Register the callback as `GATEWAY_PUBLIC_URL/oauth/enterprise-idp/callback`.
+
+After configuration, map each verified issuer and tenant ID to an enterprise principal with `mcp-admin link-identity --provider enterprise-idp --subject '<issuer>|<tenant-id>' --principal-type enterprise --principal-id <enterprise-id>`. The tenant claim defaults to `tid` and can be changed to match the provider's validated ID token.
 ## 10. How the gateway policies work
 
 - **Authentication:** gateway access tokens are random bearer strings. SQLite stores their hashes. Unknown, expired, revoked, or disabled-principal tokens are rejected.
@@ -214,7 +223,7 @@ docker compose exec gateway mcp-admin create-enterprise --client-id acme --reque
 
 Stop the services with `docker compose down`. The database volume remains. Keep it if you want to retain clients and policies. Remove it only when you intend to delete that data.
 
-For hosted apps, terminate TLS at a reverse proxy or load balancer, set `GATEWAY_PUBLIC_URL` to the public HTTPS URL, and publish the gateway through that proxy. The default Compose port is localhost-only. Change `GATEWAY_BIND_ADDRESS` only when the host firewall and TLS proxy control external access. The gateway and its sign-in page must not receive enterprise credentials over public plain HTTP.
+For hosted apps, terminate TLS at a reverse proxy or load balancer, set `GATEWAY_PUBLIC_URL` to the public HTTPS URL, and publish the gateway through that proxy. Put provider values in `.env` or a deployment secret manager; Compose passes the configured `MERI_PEHCHAAN_*` and `ENTERPRISE_IDP_*` values only to the gateway. The default Compose port is localhost-only. Change `GATEWAY_BIND_ADDRESS` only when the host firewall and TLS proxy control external access. The gateway and its sign-in page must not receive identity-provider credentials over public plain HTTP.
 
 ## 12. Configuration reference
 
@@ -240,5 +249,17 @@ Set values in `.env` for local development or in the deployment environment. Env
 | `MERI_PEHCHAAN_CLIENT_SECRET` | unset | Gateway's provider client secret; keep in a secret store |
 | `MERI_PEHCHAAN_ISSUER` | unset | Exact OIDC issuer assigned during partner onboarding |
 | `MERI_PEHCHAAN_JWKS_URL` | unset | HTTPS signing-key URL assigned during partner onboarding |
+| `ENTERPRISE_IDP_ENABLED` | `false` | Enables enterprise OIDC login for enterprise-specific public-tool policies |
+| `ENTERPRISE_IDP_AUTHORIZATION_URL` | unset | Enterprise IdP authorization endpoint |
+| `ENTERPRISE_IDP_TOKEN_URL` | unset | Enterprise IdP token endpoint |
+| `ENTERPRISE_IDP_CALLBACK_URL` | unset | Public HTTPS callback; must match gateway public URL plus `/oauth/enterprise-idp/callback` |
+| `ENTERPRISE_IDP_CLIENT_ID` | unset | Gateway's confidential OIDC client ID at the enterprise IdP |
+| `ENTERPRISE_IDP_CLIENT_SECRET` | unset | Gateway-only OIDC client secret; keep in a deployment secret manager |
+| `ENTERPRISE_IDP_ISSUER` | unset | Exact OIDC issuer configured by the enterprise IdP administrator |
+| `ENTERPRISE_IDP_JWKS_URL` | unset | HTTPS signing-key URL used to validate enterprise ID tokens |
+| `ENTERPRISE_IDP_TENANT_CLAIM` | `tid` | ID-token claim containing the enterprise tenant/organization ID |
+| `ENTERPRISE_IDP_SCOPES` | `openid profile email` | OIDC scopes requested by the gateway |
+| `ENTERPRISE_IDP_ALLOWED_ALGORITHMS` | `RS256` | Explicit ID-token signing algorithms accepted from this provider |
+| `ENTERPRISE_IDP_TOKEN_AUTH_METHOD` | `client_secret_basic` | Token endpoint client authentication (`client_secret_basic` or `client_secret_post`) |
 
 The upstream MCP servers do not authenticate requests. Keep them on a private network reachable only by the gateway.

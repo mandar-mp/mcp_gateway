@@ -85,9 +85,22 @@ def main() -> None:
     )
 
     identity = commands.add_parser(
-        "link-identity", help="Map a verified Meri Pehchaan subject to a policy principal"
+        "link-identity", help="Map a verified identity-provider value to a policy principal"
     )
-    identity.add_argument("--subject", required=True, help="Exact stable `sub` claim from the ID token")
+    identity.add_argument(
+        "--provider",
+        choices=("meri-pehchaan", "enterprise-idp"),
+        default="meri-pehchaan",
+        help="Identity provider used for sign-in (default: meri-pehchaan)",
+    )
+    identity.add_argument(
+        "--subject",
+        required=True,
+        help=(
+            "Meri Pehchaan: exact verified sub claim. Enterprise IdP: exact "
+            "issuer|tenant-id pair from the validated ID token."
+        ),
+    )
     identity.add_argument("--principal-type", required=True, choices=("enterprise", "citizen"))
     identity.add_argument("--principal-id", required=True)
 
@@ -170,12 +183,9 @@ def main() -> None:
             if not args.principal_id.strip() or len(args.principal_id) > 256:
                 raise ValueError("Principal ID must contain 1-256 non-space characters")
             database.link_external_identity(
-                "meri-pehchaan", args.subject, args.principal_type, args.principal_id
+                args.provider, args.subject, args.principal_type, args.principal_id
             )
-            print(
-                f"Meri Pehchaan subject linked to {args.principal_type} principal "
-                f"{args.principal_id}."
-            )
+            print(f"{args.provider} identity linked to {args.principal_type} principal {args.principal_id}.")
         elif args.command == "set-principal-active":
             database.set_principal_active(
                 args.principal_type,

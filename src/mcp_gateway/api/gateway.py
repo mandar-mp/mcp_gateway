@@ -9,13 +9,18 @@ from typing import Any
 import uvicorn
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
+from mcp.server.auth.routes import create_protected_resource_routes
+from pydantic import AnyHttpUrl
 
 from fastmcp import FastMCP
 from fastmcp.server import create_proxy
 from fastmcp.server.middleware import AuthMiddleware
 
 from mcp_gateway.auth.authorization import server_access_check
-from mcp_gateway.auth.oauth_provider import GatewayOAuthProvider
+from mcp_gateway.auth.oauth_provider import (
+    PUBLIC_TOOL_SCOPE,
+    GatewayOAuthProvider,
+)
 from mcp_gateway.config import http_settings, required_http_url
 from mcp_gateway.middleware.rate_limit import McpRateLimitMiddleware
 from mcp_gateway.storage.database import GatewayDatabase
@@ -77,7 +82,7 @@ def create_application(database: GatewayDatabase) -> Any:
     @api.post("/api/v1/token")
     @api.post("/oauth/token")
     async def reject_machine_token_grants() -> JSONResponse:
-        """Reject legacy grants that would bypass human Meri Pehchaan sign-in."""
+        """Reject the legacy API grant that bypasses interactive sign-in."""
         return JSONResponse(
             status_code=400,
             content={
@@ -101,6 +106,17 @@ def create_application(database: GatewayDatabase) -> Any:
     # discovery URLs, while root routes are what hosted apps commonly discover.
     for route in oauth_provider.get_routes(mcp_path="/mcp"):
         api.router.routes.append(route)
+
+    # Public tools remain anonymous by default, but enterprise users can opt in
+    # to OAuth sign-in for their organization's public policy. Publish separate
+    # resource metadata so clients know to request only the public scope.
+    api.router.routes.extend(
+        create_protected_resource_routes(
+            resource_url=AnyHttpUrl(f"{public_base_url.rstrip('/')}/mcp/public"),
+            authorization_servers=[AnyHttpUrl(public_base_url)],
+            scopes_supported=[PUBLIC_TOOL_SCOPE],
+        )
+    )
 
     # FastMCP owns /mcp and its auth lifecycle. Mounting at / keeps the public
     # path at /mcp while preserving /api/v1/token and /health on this app.

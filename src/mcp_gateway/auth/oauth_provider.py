@@ -1,9 +1,9 @@
-"""OAuth authorization server for hosted and custom MCP applications.
+"""OAuth authorization server for public enterprise and protected MCP tools.
 
 FastMCP provides OAuth discovery, client registration, authorization-code/PKCE,
-token exchange, refresh, and revocation. This provider delegates human
-authentication to Meri Pehchaan and maps verified identities to gateway policy
-principals before issuing gateway credentials.
+token exchange, refresh, and revocation. Public-tool enterprise login is
+federated to the configured enterprise OIDC provider; protected-tool login is
+federated to Meri Pehchaan. The gateway issues separate, scope-limited tokens.
 """
 
 from __future__ import annotations
@@ -36,21 +36,22 @@ from mcp_gateway.auth.meri_pehchaan import (
     create_code_challenge,
     create_code_verifier,
 )
+from mcp_gateway.auth.enterprise_idp import (
+    EnterpriseIdentityProviderClient,
+    EnterpriseIdentityProviderSettings,
+)
 from mcp_gateway.storage.database import GatewayDatabase, hash_token
 
 AUTH_CODE_TTL_SECONDS = 120
 ACCESS_TOKEN_TTL_SECONDS = 300
 REFRESH_TOKEN_TTL_SECONDS = 30 * 24 * 60 * 60
-SUPPORTED_SCOPES = ["mcp:tools"]
+PROTECTED_TOOL_SCOPE = "mcp:tools"
+PUBLIC_TOOL_SCOPE = "mcp:public"
+SUPPORTED_SCOPES = [PROTECTED_TOOL_SCOPE, PUBLIC_TOOL_SCOPE]
 
 
 class GatewayOAuthProvider(OAuthProvider):
-    """OAuth server that binds authenticated provider users to gateway policy.
-
-    Hosted and custom clients identify themselves through OAuth registration;
-    the human user authenticates with Meri Pehchaan. Only an administrator's
-    active subject mapping determines the user's enterprise or citizen policy.
-    """
+    """OAuth server with separate identity providers and scopes per access level."""
 
     def __init__(self, database: GatewayDatabase, public_base_url: str) -> None:
         self.database = database
@@ -67,19 +68,34 @@ class GatewayOAuthProvider(OAuthProvider):
         self.meri_pehchaan = (
             MeriPehchaanClient(meri_settings) if meri_settings is not None else None
         )
+        enterprise_settings = EnterpriseIdentityProviderSettings.from_environment()
+        if enterprise_settings is not None:
+            expected_callback = (
+                f"{public_base_url.rstrip('/')}/oauth/enterprise-idp/callback"
+            )
+            if enterprise_settings.callback_url != expected_callback:
+                raise ValueError(
+                    "ENTERPRISE_IDP_CALLBACK_URL must exactly match "
+                    "GATEWAY_PUBLIC_URL + /oauth/enterprise-idp/callback"
+                )
+        self.enterprise_idp = (
+            EnterpriseIdentityProviderClient(enterprise_settings)
+            if enterprise_settings is not None
+            else None
+        )
         super().__init__(
             base_url=public_base_url,
             client_registration_options=ClientRegistrationOptions(
                 enabled=True,
                 valid_scopes=SUPPORTED_SCOPES,
-                default_scopes=SUPPORTED_SCOPES,
+                default_scopes=[PROTECTED_TOOL_SCOPE],
             ),
             revocation_options=RevocationOptions(enabled=True),
-            required_scopes=SUPPORTED_SCOPES,
+            required_scopes=[PROTECTED_TOOL_SCOPE],
         )
 
     def get_routes(self, mcp_path: str | None = None) -> list[Route]:
-        """Expose Meri Pehchaan handoff endpoints alongside standard OAuth routes."""
+        """Expose both identity-provider callbacks alongside standard OAuth routes."""
         return [
             *super().get_routes(mcp_path=mcp_path),
             Route(
@@ -93,6 +109,18 @@ class GatewayOAuthProvider(OAuthProvider):
                 self._provider_callback,
                 methods=["GET"],
                 name="meri-pehchaan-callback",
+            ),
+            Route(
+                "/oauth/enterprise-idp/login",
+                self._start_enterprise_idp_login,
+                methods=["GET"],
+                name="enterprise-idp-login",
+            ),
+            Route(
+                "/oauth/enterprise-idp/callback",
+                self._enterprise_idp_callback,
+                methods=["GET"],
+                name="enterprise-idp-callback",
             ),
         ]
 
@@ -125,13 +153,18 @@ class GatewayOAuthProvider(OAuthProvider):
     async def authorize(
         self, client: OAuthClientInformationFull, params: AuthorizationParams
     ) -> str:
-        """Create a one-time OAuth transaction and start Meri Pehchaan sign-in."""
-        if self.meri_pehchaan is None:
-            raise AuthorizeError(error="temporarily_unavailable")
-        if params.scopes and any(scope not in SUPPORTED_SCOPES for scope in params.scopes):
+        """Start the IdP flow that matches the requested, restricted scope."""
+        scopes = params.scopes or [PROTECTED_TOOL_SCOPE]
+        if any(scope not in SUPPORTED_SCOPES for scope in scopes) or len(scopes) != 1:
             raise AuthorizeError(error="invalid_scope")
+        provider_key = (
+            "enterprise-idp" if scopes[0] == PUBLIC_TOOL_SCOPE else "meri-pehchaan"
+        )
+        if self._identity_provider(provider_key) is None:
+            raise AuthorizeError(error="temporarily_unavailable")
         if not params.code_challenge or params.code_challenge_method != "S256":
             raise AuthorizeError(error="invalid_request")
+        params = params.model_copy(update={"scopes": scopes})
         request_id = secrets.token_urlsafe(32)
         csrf_token = secrets.token_urlsafe(32)
         expires_at = int(time.time()) + 600
@@ -145,7 +178,7 @@ class GatewayOAuthProvider(OAuthProvider):
             expires_at,
         )
         return (
-            f"{str(self.base_url).rstrip('/')}/oauth/meri-pehchaan/login?"
+            f"{str(self.base_url).rstrip('/')}/oauth/{provider_key}/login?"
             f"{urlencode({'request_id': request_id, 'csrf': csrf_token})}"
         )
 
@@ -161,8 +194,21 @@ class GatewayOAuthProvider(OAuthProvider):
             )
 
     async def _start_provider_login(self, request: Request) -> RedirectResponse | HTMLResponse:
-        """Send the browser to Meri Pehchaan with one-time state and PKCE."""
-        if self.meri_pehchaan is None:
+        """Begin the protected-tool Meri Pehchaan login."""
+        return await self._start_external_login(request, "meri-pehchaan")
+
+    async def _start_enterprise_idp_login(
+        self, request: Request
+    ) -> RedirectResponse | HTMLResponse:
+        """Begin enterprise sign-in for enterprise-specific public-tool policies."""
+        return await self._start_external_login(request, "enterprise-idp")
+
+    async def _start_external_login(
+        self, request: Request, provider_key: str
+    ) -> RedirectResponse | HTMLResponse:
+        """Start an external login with one-time state, PKCE, and OIDC nonce."""
+        identity_provider = self._identity_provider(provider_key)
+        if identity_provider is None:
             return HTMLResponse("Identity sign-in is not configured.", status_code=503)
         request_id = request.query_params.get("request_id", "")
         csrf = request.query_params.get("csrf", "")
@@ -177,47 +223,70 @@ class GatewayOAuthProvider(OAuthProvider):
                 headers={"Cache-Control": "no-store"},
             )
 
-        login_limit = await asyncio.to_thread(
+        limit = await asyncio.to_thread(
             self.database.consume_token_exchange_limit,
             request.client.host if request.client else "unknown",
         )
-        if not login_limit.allowed:
+        if not limit.allowed:
             return HTMLResponse(
                 "Too many sign-in attempts. Please wait and try again.",
                 status_code=429,
-                headers={
-                    "Cache-Control": "no-store",
-                    "Retry-After": str(login_limit.retry_after),
-                },
+                headers={"Cache-Control": "no-store", "Retry-After": str(limit.retry_after)},
             )
 
         verifier = create_code_verifier()
+        nonce = secrets.token_urlsafe(32) if provider_key == "enterprise-idp" else ""
         state = f"{request_id}.{csrf}"
         await asyncio.to_thread(
             self._create_provider_session,
             state,
             request_id,
+            provider_key,
             verifier,
+            nonce,
             login_request["expires_at"],
         )
+        challenge = create_code_challenge(verifier)
+        if provider_key == "enterprise-idp":
+            target_url = identity_provider.authorization_url(
+                state=state, nonce=nonce, code_challenge=challenge
+            )
+        else:
+            target_url = identity_provider.authorization_url(
+                state=state, code_challenge=challenge
+            )
         return RedirectResponse(
-            self.meri_pehchaan.authorization_url(
-                state=state,
-                code_challenge=create_code_challenge(verifier),
-            ),
-            status_code=303,
-            headers={"Cache-Control": "no-store"},
+            target_url, status_code=303, headers={"Cache-Control": "no-store"}
         )
 
     async def _provider_callback(self, request: Request) -> HTMLResponse | RedirectResponse:
-        """Validate state, exchange Meri Pehchaan code, and return a gateway code."""
-        if self.meri_pehchaan is None:
+        """Complete the protected-tool Meri Pehchaan login."""
+        return await self._complete_external_login(request, "meri-pehchaan")
+
+    async def _enterprise_idp_callback(
+        self, request: Request
+    ) -> HTMLResponse | RedirectResponse:
+        """Complete enterprise OIDC login and return a public-only gateway code."""
+        return await self._complete_external_login(request, "enterprise-idp")
+
+    async def _complete_external_login(
+        self, request: Request, expected_provider: str
+    ) -> HTMLResponse | RedirectResponse:
+        """Validate external identity and resume the gateway OAuth code flow."""
+        identity_provider = self._identity_provider(expected_provider)
+        if identity_provider is None:
             return HTMLResponse("Identity sign-in is not configured.", status_code=503)
         state = request.query_params.get("state", "")
         provider_code = request.query_params.get("code", "")
+        if request.query_params.get("error"):
+            return HTMLResponse(
+                "Sign-in was cancelled or denied. Restart the connection.", status_code=400
+            )
         request_id, separator, csrf = state.partition(".")
         if not separator or not request_id or not csrf or not provider_code:
-            return HTMLResponse("Sign-in could not be completed. Restart the connection.", status_code=400)
+            return HTMLResponse(
+                "Sign-in could not be completed. Restart the connection.", status_code=400
+            )
 
         login_request = await asyncio.to_thread(self._get_login_request, request_id)
         if (
@@ -225,19 +294,44 @@ class GatewayOAuthProvider(OAuthProvider):
             or not secrets.compare_digest(login_request["csrf_hash"], hash_token(csrf))
         ):
             return HTMLResponse("Sign-in request expired. Restart the connection.", status_code=400)
-        verifier = await asyncio.to_thread(self._consume_provider_session, state, request_id)
-        if verifier is None:
+        params = AuthorizationParams.model_validate_json(login_request["params_json"])
+        expected_scope = (
+            PUBLIC_TOOL_SCOPE if expected_provider == "enterprise-idp" else PROTECTED_TOOL_SCOPE
+        )
+        if params.scopes != [expected_scope]:
+            return HTMLResponse("Requested access does not match the sign-in method.", status_code=400)
+        provider_session = await asyncio.to_thread(
+            self._consume_provider_session, state, request_id
+        )
+        if provider_session is None:
             return HTMLResponse("Sign-in request has already been used.", status_code=400)
+        provider_key, verifier, nonce = provider_session
+        if provider_key != expected_provider:
+            return HTMLResponse("Sign-in provider did not match the request.", status_code=400)
 
         try:
-            claims = await self.meri_pehchaan.exchange_code(provider_code, verifier)
+            if expected_provider == "enterprise-idp":
+                claims = await identity_provider.exchange_code(provider_code, verifier, nonce)
+                idp_settings = self.enterprise_idp.settings
+                external_subject = f"{idp_settings.issuer}|{claims['_gateway_tenant_id']}"
+                principal = await asyncio.to_thread(
+                    self.database.resolve_external_identity,
+                    "enterprise-idp",
+                    external_subject,
+                )
+                if principal is not None and principal[0] != "enterprise":
+                    principal = None
+            else:
+                claims = await identity_provider.exchange_code(provider_code, verifier)
+                principal = await asyncio.to_thread(
+                    self.database.resolve_external_identity,
+                    "meri-pehchaan",
+                    claims["sub"],
+                )
         except Exception:
-            # Do not include provider responses or tokens in a browser error page.
+            # Provider errors and tokens must never appear in browser responses.
             return HTMLResponse("Identity verification failed. Please try again.", status_code=401)
 
-        principal = await asyncio.to_thread(
-            self.database.resolve_external_identity, "meri-pehchaan", claims["sub"]
-        )
         if principal is None:
             return HTMLResponse(
                 "This verified account is not enabled for MCP access. Contact the service administrator.",
@@ -245,9 +339,8 @@ class GatewayOAuthProvider(OAuthProvider):
                 headers={"Cache-Control": "no-store"},
             )
         principal_type, principal_id = principal
-        params = AuthorizationParams.model_validate_json(login_request["params_json"])
         code_value = secrets.token_urlsafe(32)
-        scopes = params.scopes or SUPPORTED_SCOPES
+        scopes = params.scopes or [PROTECTED_TOOL_SCOPE]
         code = AuthorizationCode(
             code=code_value,
             scopes=scopes,
@@ -271,22 +364,31 @@ class GatewayOAuthProvider(OAuthProvider):
         return RedirectResponse(callback_url, status_code=303, headers={"Cache-Control": "no-store"})
 
     def _create_provider_session(
-        self, state: str, request_id: str, verifier: str, expires_at: int
+        self,
+        state: str,
+        request_id: str,
+        provider_key: str,
+        verifier: str,
+        nonce: str,
+        expires_at: int,
     ) -> None:
         with closing(self.database._connect()) as connection:
             connection.execute(
-                """INSERT INTO meri_login_sessions
-                   (state_hash, request_hash, code_verifier, expires_at) VALUES (?, ?, ?, ?)""",
-                (hash_token(state), hash_token(request_id), verifier, expires_at),
+                """INSERT INTO oauth_provider_sessions
+                   (state_hash, request_hash, provider_key, code_verifier, nonce, expires_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (hash_token(state), hash_token(request_id), provider_key, verifier, nonce or None, expires_at),
             )
 
-    def _consume_provider_session(self, state: str, request_id: str) -> str | None:
-        """Atomically consume a callback state and its original OAuth request."""
+    def _consume_provider_session(
+        self, state: str, request_id: str
+    ) -> tuple[str, str, str] | None:
+        """Atomically consume one provider state and its PKCE verifier."""
         now = int(time.time())
         with closing(self.database._connect()) as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
-                """SELECT code_verifier FROM meri_login_sessions
+                """SELECT provider_key, code_verifier, nonce FROM oauth_provider_sessions
                    WHERE state_hash = ? AND request_hash = ? AND expires_at > ?""",
                 (hash_token(state), hash_token(request_id), now),
             ).fetchone()
@@ -294,14 +396,22 @@ class GatewayOAuthProvider(OAuthProvider):
                 connection.rollback()
                 return None
             connection.execute(
-                "DELETE FROM meri_login_sessions WHERE state_hash = ?", (hash_token(state),)
+                "DELETE FROM oauth_provider_sessions WHERE state_hash = ?", (hash_token(state),)
             )
             connection.execute(
                 "DELETE FROM oauth_login_requests WHERE request_hash = ? AND expires_at > ?",
                 (hash_token(request_id), now),
             )
             connection.commit()
-            return row["code_verifier"]
+            return row["provider_key"], row["code_verifier"], row["nonce"] or ""
+
+    def _identity_provider(self, provider_key: str) -> Any | None:
+        """Resolve only the provider selected by the validated OAuth scope."""
+        if provider_key == "meri-pehchaan":
+            return self.meri_pehchaan
+        if provider_key == "enterprise-idp":
+            return self.enterprise_idp
+        return None
 
     async def load_authorization_code(
         self, client: OAuthClientInformationFull, authorization_code: str
@@ -349,6 +459,13 @@ class GatewayOAuthProvider(OAuthProvider):
         connection = self.database._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
+            active_principal = connection.execute(
+                """SELECT 1 FROM principals
+                   WHERE principal_type = ? AND principal_id = ? AND is_active = 1""",
+                (principal_type, principal_id),
+            ).fetchone()
+            if active_principal is None:
+                raise TokenError(error="invalid_grant")
             # Deleting the code inside this transaction makes it single-use even
             # when two token requests race to redeem the same authorization code.
             deleted = connection.execute(

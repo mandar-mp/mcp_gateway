@@ -18,15 +18,15 @@ class DatabaseTokenVerifier(TokenVerifier):
 
     async def verify_token(self, token: str) -> AccessToken | None:
         """Return a verified federated human identity for an active gateway token."""
-        identity = await asyncio.to_thread(self.database.federated_token_identity, token)
-        if identity is None:
+        details = await asyncio.to_thread(self.database.federated_token_details, token)
+        if details is None:
             return None
-        principal_type, principal_id, expires_at = identity
+        principal_type, principal_id, expires_at, scopes = details
         return AccessToken(
             token=token,
             client_id=principal_id,
             subject=principal_id,
-            scopes=["mcp:tools"],
+            scopes=scopes,
             expires_at=expires_at,
             claims={"principal_type": principal_type, "principal_id": principal_id},
         )
@@ -37,6 +37,8 @@ def server_access_check(database: GatewayDatabase) -> AuthCheck:
 
     async def check(context: AuthContext) -> bool:
         if context.token is None or context.component is None:
+            return False
+        if "mcp:tools" not in context.token.scopes:
             return False
 
         # The gateway's multi-server proxy prefixes names with the upstream key.

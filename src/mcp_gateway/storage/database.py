@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import json
 import os
 import secrets
 import sqlite3
@@ -263,6 +264,14 @@ class GatewayDatabase:
                     state_hash TEXT PRIMARY KEY,
                     request_hash TEXT NOT NULL REFERENCES oauth_login_requests(request_hash) ON DELETE CASCADE,
                     code_verifier TEXT NOT NULL,
+                    expires_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS oauth_provider_sessions (
+                    state_hash TEXT PRIMARY KEY,
+                    request_hash TEXT NOT NULL REFERENCES oauth_login_requests(request_hash) ON DELETE CASCADE,
+                    provider_key TEXT NOT NULL CHECK (provider_key IN ('meri-pehchaan', 'enterprise-idp')),
+                    code_verifier TEXT NOT NULL,
+                    nonce TEXT,
                     expires_at INTEGER NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_federated_access_expiry
@@ -534,8 +543,12 @@ class GatewayDatabase:
         self, provider: str, subject: str, principal_type: str, principal_id: str
     ) -> None:
         """Map a provider-verified stable subject to an operator-managed policy principal."""
-        if provider != "meri-pehchaan" or not subject.strip():
+        if provider not in {"meri-pehchaan", "enterprise-idp"} or not subject.strip():
             raise ValueError("A supported provider and non-empty subject are required")
+        if provider == "enterprise-idp" and principal_type != "enterprise":
+            raise ValueError("Enterprise IdP subjects can only map to enterprise principals")
+        if principal_type not in {"enterprise", "citizen"}:
+            raise ValueError("Principal type must be 'enterprise' or 'citizen'")
         with closing(self._connect()) as connection:
             connection.execute(
                 """INSERT INTO external_identities
@@ -616,16 +629,31 @@ class GatewayDatabase:
 
     def federated_token_identity(self, token: str) -> tuple[str, str, int] | None:
         """Resolve an active, unexpired federated gateway token to its principal."""
+        details = self.federated_token_details(token)
+        if details:
+            principal_type, principal_id, expires_at, _ = details
+            return principal_type, principal_id, expires_at
+        return None
+
+    def federated_token_details(
+        self, token: str
+    ) -> tuple[str, str, int, list[str]] | None:
+        """Resolve a token to its active principal, expiry, and granted scopes."""
         with closing(self._connect()) as connection:
             row = connection.execute(
-                """SELECT t.principal_type, t.principal_id, t.expires_at
+                """SELECT t.principal_type, t.principal_id, t.expires_at, t.scopes_json
                    FROM oauth_federated_access_tokens AS t JOIN principals AS p
                      ON p.principal_type = t.principal_type AND p.principal_id = t.principal_id
                    WHERE t.token_hash = ? AND t.expires_at > ? AND p.is_active = 1""",
                 (hash_token(token), int(time.time())),
             ).fetchone()
         if row:
-            return row["principal_type"], row["principal_id"], row["expires_at"]
+            return (
+                row["principal_type"],
+                row["principal_id"],
+                row["expires_at"],
+                json.loads(row["scopes_json"]),
+            )
         return None
 
     def consume_principal_rate_limit(
